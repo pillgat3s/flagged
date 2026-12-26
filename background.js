@@ -66,6 +66,37 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return;
   }
 
+  // Cross-origin AboutAccountQuery fallback (api.x.com) for content.js.
+  // Only the exact api.x.com AboutAccountQuery URL shape is allowed.
+  if (msg && msg.type === "flagged:fetch-about") {
+    let url;
+    try { url = new URL(String(msg.url || "")); } catch (_) { url = null; }
+    if (
+      !url ||
+      url.origin !== "https://api.x.com" ||
+      !/^\/graphql\/[A-Za-z0-9_-]+\/AboutAccountQuery$/.test(url.pathname)
+    ) {
+      sendResponse({ status: 0, json: null });
+      return;
+    }
+    fetch(url.href, {
+      method: "GET",
+      credentials: "include",
+      headers: {
+        "Authorization":
+          "Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA",
+        "X-Csrf-Token": typeof msg.csrf === "string" ? msg.csrf : ""
+      }
+    })
+      .then(async (res) => {
+        let json = null;
+        try { json = await res.json(); } catch (_) {}
+        sendResponse({ status: res.status, json });
+      })
+      .catch(() => sendResponse({ status: 0, json: null }));
+    return true; // keep the message channel open for the async response
+  }
+
   if (msg && msg.type === "rate-limit:info") {
     sendResponse({ rateLimitedUntil });
     return;

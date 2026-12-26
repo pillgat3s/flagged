@@ -72,6 +72,117 @@ const RESERVED_PATHS = new Set([
 ]);
 // Use the AboutAccountQuery ID you saw in DevTools
 const QUERY_ID = "XRqGa7EeokUU5kppkh13EA";
+// X's rebuilt web app (abs.twimg.com/x-web) calls AboutAccountQuery on api.x.com with
+// its own persisted id, which changes between builds. Used as a fallback when the
+// classic x.com/i/api lookup does not return an account.
+const NEW_QUERY_ID = "DKYmDejxjofl1MTJnJgFfQ";
+// X's public guest bearer token — same one every browser sends for unauthenticated
+// requests. Embedded in x.com's own JS and intentionally public, not a secret.
+const X_BEARER =
+  "Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
+
+// -----------------------------
+// X layout detection (classic app vs rebuilt "x-web" app)
+// -----------------------------
+// X is rolling out a rebuilt web app. It tags <html> with data-app-version and renders
+// no data-testid hooks, so every classic selector below finds nothing there.
+// The classic app never sets data-app-version.
+const NEW_STATUS_PATH = /^\/([A-Za-z0-9_]{1,15})\/status\/\d+/;
+const NEW_PROFILE_PATH = /^\/([A-Za-z0-9_]{1,15})\/?$/;
+const NEW_HANDLE_TEXT = /^@([A-Za-z0-9_]{1,15})$/;
+// Marks elements the extension processed, so they can be reset in either layout.
+const NODE_ATTR = "data-flagged-node";
+
+function isNewXLayout() {
+  try {
+    return document.documentElement.hasAttribute("data-app-version");
+  } catch (_) {
+    return false;
+  }
+}
+
+function isReservedHandle(handle) {
+  return !handle || RESERVED_PATHS.has(String(handle).toLowerCase());
+}
+
+// First "@handle" text inside scope that belongs to owner (not to a nested quote article).
+function newLayoutHandleText(scope, owner) {
+  if (!scope) return null;
+  for (const node of scope.querySelectorAll('span[dir="ltr"]')) {
+    if (owner && node.closest("article") !== owner) continue;
+    const m = NEW_HANDLE_TEXT.exec((node.textContent || "").trim());
+    if (m && !isReservedHandle(m[1])) return m[1];
+  }
+  return null;
+}
+
+function newLayoutProfileHandle(href) {
+  const m = NEW_PROFILE_PATH.exec(href || "");
+  return m && !isReservedHandle(m[1]) ? m[1] : null;
+}
+
+// Author of a post <article> in the rebuilt app.
+function getNewLayoutAuthorHandle(article) {
+  // The author's own "@handle" (quote cards link as a whole, so they have no author link).
+  const fromText = newLayoutHandleText(article, article);
+  if (fromText) return fromText;
+
+  // A profile link inside this article's own header.
+  for (const link of article.querySelectorAll('a[href^="/"]')) {
+    if (link.closest("article") !== article) continue;
+    const h = newLayoutProfileHandle(link.getAttribute("href") || "");
+    if (h) return h;
+  }
+
+  // Avatar alt text "@handle".
+  for (const img of article.querySelectorAll('img[alt^="@"]')) {
+    if (img.closest("article") !== article) continue;
+    const m = NEW_HANDLE_TEXT.exec((img.getAttribute("alt") || "").trim());
+    if (m && !isReservedHandle(m[1])) return m[1];
+  }
+
+  // The clickable wrapper around the article: data-href="/<handle>/status/<id>".
+  const wrapper = article.closest("[data-href]");
+  if (wrapper) {
+    const m = NEW_STATUS_PATH.exec(wrapper.getAttribute("data-href") || "");
+    if (m && !isReservedHandle(m[1])) return m[1];
+  }
+  return null;
+}
+
+// Top-level posts and nested quote cards are both <article> elements.
+function getNewLayoutPosts() {
+  return Array.from(document.querySelectorAll("article")).filter((article) =>
+    !!(
+      article.querySelector('[data-post-avatar], .x-middot-group, [id$="-author"], span[dir="ltr"]') ||
+      (article.parentElement && article.parentElement.closest('[data-href*="/status/"]'))
+    )
+  );
+}
+
+// People rows (followers, search, who to follow...) are [data-href="/<handle>"] outside posts.
+function getNewLayoutUserCells() {
+  return Array.from(document.querySelectorAll("[data-href]")).filter((cell) => {
+    if (cell.closest("article")) return false;
+    return !!newLayoutProfileHandle(cell.getAttribute("data-href") || "");
+  });
+}
+
+// Where the flag badge belongs in the rebuilt app: the author's name/handle block.
+function getNewLayoutNameContainer(el) {
+  const isPost = el.tagName === "ARTICLE";
+  const groups = Array.from(el.querySelectorAll('.x-middot-group, [data-anchor-to-hovered-child]'));
+  for (const g of groups) {
+    if (isPost && g.closest("article") !== el) continue;
+    if (g.classList && g.classList.contains("x-middot-group")) return g;
+    return g.parentElement || g;
+  }
+  const line = Array.from(el.querySelectorAll('[id$="-author"]')).find(
+    (n) => !isPost || n.closest("article") === el
+  );
+  if (line && line.parentElement) return line.parentElement.parentElement || line.parentElement;
+  return null;
+}
 
 // In-memory cache: handle -> { blocked: boolean, country: string | null }
 const countryCache = new Map();
@@ -312,9 +423,19 @@ function isBookmarksView() {
 }
 
 function refreshOwnHandle() {
-  const profileLink = document.querySelector(
+  let profileLink = document.querySelector(
     'a[data-testid="AppTabBar_Profile_Link"]'
   );
+  if (!profileLink && isNewXLayout()) {
+    // Rebuilt app: the side-nav Profile item is the nav link holding the person icon.
+    for (const icon of document.querySelectorAll('nav svg[data-icon="icon-person"]')) {
+      const link = icon.closest("a[href]");
+      if (link && newLayoutProfileHandle(link.getAttribute("href") || "")) {
+        profileLink = link;
+        break;
+      }
+    }
+  }
   if (profileLink) {
     const href = profileLink.getAttribute("href") || "";
     const part = href.split("/").filter(Boolean)[0];
@@ -893,9 +1014,14 @@ function isBlacklisted(handle) {
 function matchesPermalinkTweet(el) {
   const permalinkId = getPermalinkStatusId();
   if (!isPermalinkView() || !permalinkId) return false;
-  const links = el.querySelectorAll('a[href*="/status/"]');
+  const links = Array.from(el.querySelectorAll('a[href*="/status/"]'));
+  if (isNewXLayout()) {
+    links.push(...el.querySelectorAll('[data-href*="/status/"]'));
+    const wrapper = el.closest('[data-href*="/status/"]');
+    if (wrapper) links.push(wrapper);
+  }
   for (const link of links) {
-    const href = link.getAttribute("href") || "";
+    const href = link.getAttribute("href") || link.getAttribute("data-href") || "";
     const match = href.match(/\/status\/(\d+)/);
     if (match && match[1] === permalinkId) {
       return true;
@@ -978,6 +1104,50 @@ function buildQueryUrl(handle) {
   return `https://x.com/i/api/graphql/${QUERY_ID}/AboutAccountQuery?variables=${vars}`;
 }
 
+function buildNewQueryUrl(handle) {
+  const vars = encodeURIComponent(JSON.stringify({ screenName: handle }));
+  return `https://api.x.com/graphql/${NEW_QUERY_ID}/AboutAccountQuery?variables=${vars}`;
+}
+
+function aboutResultOf(json) {
+  return json?.data?.user_result_by_screen_name?.result || null;
+}
+
+// api.x.com is cross-origin for x.com pages, so ask the background service worker
+// (which has host permission for api.x.com) and fall back to a direct fetch.
+async function fetchNewAboutAccount(handle, csrf) {
+  const url = buildNewQueryUrl(handle);
+  try {
+    const viaBackground = await new Promise((resolve) => {
+      try {
+        if (!chrome.runtime?.id || !chrome.runtime.sendMessage) return resolve(null);
+        chrome.runtime.sendMessage({ type: "flagged:fetch-about", url, csrf: csrf || "" }, (res) => {
+          if (chrome.runtime.lastError || !res) return resolve(null);
+          resolve(res);
+        });
+      } catch (_) {
+        resolve(null);
+      }
+    });
+    if (viaBackground && typeof viaBackground.status === "number" && viaBackground.status > 0) {
+      return viaBackground; // { status, json }
+    }
+  } catch (_) {}
+
+  try {
+    const res = await fetch(url, {
+      method: "GET",
+      credentials: "include",
+      headers: { "Authorization": X_BEARER, "X-Csrf-Token": csrf || "" }
+    });
+    let json = null;
+    try { json = await res.json(); } catch (_) {}
+    return { status: res.status, json };
+  } catch (_) {
+    return null;
+  }
+}
+
 function getHandleFromTweet(tweetEl) {
   const a = tweetEl.querySelector('a[href^="/"][role="link"]');
   if (!a) return null;
@@ -1001,7 +1171,10 @@ function getAuthorHandle(tweetEl) {
     const part = href.split("/").filter(Boolean)[0];
     if (part) return part;
   }
-  return getHandleFromTweet(tweetEl);
+  const classic = getHandleFromTweet(tweetEl);
+  if (classic) return classic;
+  if (isNewXLayout()) return getNewLayoutAuthorHandle(tweetEl);
+  return null;
 }
 
 function getHandleFromUserCell(cellEl) {
@@ -1028,6 +1201,13 @@ function getHandleFromUserCell(cellEl) {
     return handleSpan.textContent.replace(/^@/, "");
   }
 
+  if (isNewXLayout()) {
+    const fromHref = newLayoutProfileHandle(cellEl.getAttribute("data-href") || "");
+    if (fromHref) return fromHref;
+    const fromText = newLayoutHandleText(cellEl, null);
+    if (fromText) return fromText;
+  }
+
   // Fallback: aria-labels often contain "@handle"
   const withAria = [cellEl, ...Array.from(cellEl.querySelectorAll("[aria-label]"))];
   for (const node of withAria) {
@@ -1046,8 +1226,32 @@ function enqueue(handle) {
   const key = canonicalHandle(handle);
   if (!key) return;
   if (countryCache.has(key)) return;
+  const retryAt = failedLookupRetryAt.get(key);
+  if (retryAt && Date.now() < retryAt) return;
   if (handleQueue.includes(key)) return;
   handleQueue.push(key);
+}
+
+// Failed X lookups are NOT cached as "unknown" (that used to stick until reload).
+// They are retried after a short cooldown so a broken endpoint can't cause a request loop.
+const failedLookupRetryAt = new Map();
+const FAILED_LOOKUP_RETRY_MS = 60 * 1000;
+let failedLookupRetryTimer = null;
+
+function markLookupFailed(handle) {
+  failedLookupRetryAt.set(handle, Date.now() + FAILED_LOOKUP_RETRY_MS);
+  if (!failedLookupRetryTimer) {
+    failedLookupRetryTimer = setTimeout(() => {
+      failedLookupRetryTimer = null;
+      const now = Date.now();
+      for (const [h, t] of failedLookupRetryAt.entries()) {
+        if (t <= now) failedLookupRetryAt.delete(h);
+      }
+      try {
+        if (noJeetEnabled) filterPage();
+      } catch (_) {}
+    }, FAILED_LOOKUP_RETRY_MS + 50);
+  }
 }
 
 // -----------------------------
@@ -1088,19 +1292,21 @@ async function processQueue() {
     if (!usePostMethod && now < getRateLimitedUntil) usePostMethod = true;
     const method = usePostMethod ? "POST" : "GET";
 
-    const res = await fetch(url, {
-      method,
-      credentials: "include",
-      headers: {
-        // X's public guest bearer token — same one every browser sends for unauthenticated
-        // requests. Embedded in x.com's own JS and intentionally public, not a secret.
-        "Authorization":
-          "Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA",
-        "X-Csrf-Token": csrf || ""
-      }
-    });
+    let res = null;
+    try {
+      res = await fetch(url, {
+        method,
+        credentials: "include",
+        headers: {
+          "Authorization": X_BEARER,
+          "X-Csrf-Token": csrf || ""
+        }
+      });
+    } catch (e) {
+      res = null; // network error on the classic endpoint — try the fallback below
+    }
 
-    if (res.status === 429) {
+    if (res && res.status === 429) {
       // Mark this method's bucket as exhausted and flip to the other one.
       if (usePostMethod) {
         postRateLimitedUntil = Date.now() + RATE_LIMIT_BACKOFF_MS;
@@ -1124,22 +1330,40 @@ async function processQueue() {
       return;
     }
 
-    if (!res.ok) {
-      countryCache.set(handle, buildCacheEntry(null));
+    let json = null;
+    if (res && res.ok) {
+      try {
+        json = await res.json();
+      } catch (e) {
+        json = null;
+      }
+    }
+
+    let result = aboutResultOf(json);
+
+    // Fallback: X's rebuilt app serves AboutAccountQuery from api.x.com with a
+    // different persisted id. Only used when the classic lookup gave no account.
+    if (!result) {
+      const fb = await fetchNewAboutAccount(handle, csrf);
+      if (fb && fb.status === 429) {
+        rateLimitedUntil = Date.now() + RATE_LIMIT_BACKOFF_MS;
+        try { chrome.storage.local.set({ rateLimitedUntil }); } catch (_) {}
+        setExtensionStatus("rate_limited");
+        if (!handleQueue.includes(handle)) handleQueue.unshift(handle);
+        return;
+      }
+      result = fb ? aboutResultOf(fb.json) : null;
+    }
+
+    if (!result) {
+      // Lookup failed (endpoint/query id rejected, network error, bad JSON).
+      // Do not cache it as "unknown"; allow a retry after the cooldown.
+      markLookupFailed(handle);
       return;
     }
 
-    let json;
-    try {
-      json = await res.json();
-    } catch (e) {
-      countryCache.set(handle, buildCacheEntry(null));
-      return;
-    }
-
-    const country =
-      json?.data?.user_result_by_screen_name?.result?.about_profile
-        ?.account_based_in || null;
+    failedLookupRetryAt.delete(handle);
+    const country = result?.about_profile?.account_based_in || null;
 
     countryCache.set(handle, buildCacheEntry(country));
     saveEntryToLocalDB(handle, country); // <-- persist to DB
@@ -1149,7 +1373,7 @@ async function processQueue() {
       try { chrome.storage.local.remove("rateLimitedUntil"); } catch (_) {}
     }
   } catch (e) {
-    countryCache.set(handle, buildCacheEntry(null));
+    markLookupFailed(handle);
   } finally {
     activeFetches--;
     filterPage();
@@ -1172,7 +1396,7 @@ function clearOverlays() {
 
 function resetCheckedFlags() {
   document
-    .querySelectorAll('article[data-testid="tweet"], div[data-testid="UserCell"]')
+    .querySelectorAll('article[data-testid="tweet"], div[data-testid="UserCell"], [' + NODE_ATTR + ']')
     .forEach((el) => {
       delete el.dataset.flaggedChecked;
       delete el.dataset.flaggedBlured;
@@ -1231,6 +1455,7 @@ function renderFlagBadge(el, cached, handle) {
   const nameContainer =
     el.querySelector('div[data-testid="User-Name"]') ||
     el.querySelector('div[data-testid="UserName"]') ||
+    (isNewXLayout() ? getNewLayoutNameContainer(el) : null) ||
     el;
 
   const target =
@@ -1403,7 +1628,14 @@ function addOverlay(el, country, isBlacklisted = false) {
 // -----------------------------
 function hasGovernmentBadge(el) {
   const nameEl = el.querySelector('[data-testid="User-Name"], [data-testid="UserName"]') || el;
-  return !!nameEl.querySelector('[data-testid="icon-verified"] path[fill="#829aab"]');
+  if (nameEl.querySelector('[data-testid="icon-verified"] path[fill="#829aab"]')) return true;
+  if (isNewXLayout()) {
+    // Rebuilt app draws the grey government check as #icon-verified-government-*.
+    const isPost = el.tagName === "ARTICLE";
+    return Array.from(el.querySelectorAll('svg[data-icon^="icon-verified-government"], use[href^="#icon-verified-government"]'))
+      .some((n) => !isPost || n.closest("article") === el);
+  }
+  return false;
 }
 
 function isGovFiltered(handle) {
@@ -1543,6 +1775,7 @@ function checkDmProfileCard() {
     if (linkEl.closest('[data-testid="UserCell"]')) return;
     if (linkEl.closest('nav')) return;
     if (linkEl.closest('[data-testid="SideNav_AccountSwitcher_Button"]')) return;
+    if (isNewXLayout() && linkEl.closest("article, [data-href]")) return;
     const href = linkEl.getAttribute("href") || "";
     const parts = href.split("/").filter(Boolean);
     if (parts.length !== 1) return; // only /{handle} links
@@ -1572,6 +1805,21 @@ function filterPage() {
     clearOverlays();
     resetCheckedFlags();
     handleQueue.length = 0;
+    return;
+  }
+
+  if (isNewXLayout()) {
+    getNewLayoutPosts().forEach((el) => {
+      el.setAttribute(NODE_ATTR, "post");
+      checkTweet(el);
+    });
+    getNewLayoutUserCells().forEach((el) => {
+      el.setAttribute(NODE_ATTR, "user");
+      checkUserCell(el);
+    });
+    if (location.pathname.startsWith("/messages")) {
+      checkDmProfileCard();
+    }
     return;
   }
 

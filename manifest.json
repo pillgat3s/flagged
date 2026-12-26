@@ -1,8 +1,9 @@
 {
     "manifest_version": 3,
     "name": "Flagged",
-    "version": "1.1.3",
+    "version": "1.1.4",
     "description": "See country flags on every X (Twitter) account. Filter your timeline by country — blur or hide posts.",
+    "homepage_url": "https://github.com/pillgat3s/flagged",
     "permissions": ["storage", "unlimitedStorage"],
     "icons": {
       "16": "icons/flagged_16.png",
@@ -13,7 +14,8 @@
     "host_permissions": [
       "https://x.com/*",
       "https://twitter.com/*",
-      "https://flagged.pillgates777.workers.dev/*"
+      "https://flagged.pillgates777.workers.dev/*",
+      "https://api.x.com/*"
     ],
     "content_scripts": [
       {
